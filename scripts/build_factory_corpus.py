@@ -160,6 +160,7 @@ def parse_page(path, vehicle, manual_root, page_ids):
     procedure=extract_procedure(main,source,manual_root,page_ids)
     if procedure is not None: source["procedure"]=procedure
     source["technicalRecords"]=normalize_technical(source,tables)
+    source["figureTorqueRecords"]=extract_figure_torques(main,source,manual_root,page_ids)
     diagnostic=extract_diagnostics(main,source,page_ids)
     if diagnostic is not None: source["diagnostic"]=diagnostic
     return source,tables,passages,warnings
@@ -524,6 +525,56 @@ def validate_relationships(dest, shards, vehicle):
     return {"review":"candidate","executionEnabled":False,"counts":dict(counts),"issues":issues},links,[{"code":code,"sourceIds":ids} for code,ids in sorted(dtcs.items())]
 
 
+
+def extract_figure_torques(main,source,manual_root,page_ids):
+    """Capture Subaru's figure-local textual torque legends, never guess callout identity."""
+    if not any(re.search(r"components?\s+with\s+torque\s+specifications?",c,re.I) for c in source["breadcrumbs"]):
+        return []
+    records=[]; figure=None; units=None
+    # A new figure, list item or intervening unrelated paragraph ends the prior legend.
+    for node in main.find_all(["div","li","p","table"]):
+        if node.name=="li":
+            figure=None; units=None
+        elif node.name=="table":
+            figure=None; units=None
+        elif node.name=="div" and "imageHolder" in node.get("class",[]):
+            units=None
+            img=node.find("img",src=True)
+            target=relative_target(img["src"],"pages") if img else None
+            caption=node.select_one(".imageCaption")
+            figure={"figureId":node.get("id"),"assetPath":target,
+                    "assetExists":bool(target and (manual_root/target).is_file()),
+                    "caption":clean(caption.get_text(" ",strip=True)) if caption else "",
+                    "anchors":[a["name"] for a in node.find_all("a",attrs={"name":True})]}
+            records.append({"id":source["id"]+":figure-torque:"+str(len(records)),
+                            "sourceId":source["id"],"figure":figure,"kind":"figure-evidence",
+                            "review":"candidate","executionEnabled":False})
+        elif node.name=="p" and figure:
+            value=clean(node.get_text(" ",strip=True))
+            if re.fullmatch(r"Tightening torque:\s*N[.·* ]m\s*\(kgf[-.·* ]m,\s*ft[-.·* ]lb(?:f)?\)",value,re.I):
+                units=value; continue
+            match=re.match(r"^(T\d*)\s*:\s*(.*)$",value,re.I)
+            if not match or not units:
+                units=None; continue
+            label,raw=match.groups()
+            parsed=re.fullmatch(r"(\d+(?:\.\d+)?)\s*\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)",raw)
+            refs=[]
+            for a in node.find_all("a",href=True):
+                target=relative_target(a["href"],"pages")
+                n=re.fullmatch(r"pages/(\d+)\.html?",target or "",re.I)
+                if n:
+                    page=int(n.group(1)); refs.append({"targetId":source_id(source["id"].split(":")[0],page),
+                      "anchor":unquote(urlsplit(a["href"]).fragment),"targetExists":page in page_ids})
+            values=[{"value":float(v),"unit":u} for v,u in zip(parsed.groups(),("N·m","kgf·m","ft·lbf"))] if parsed else []
+            records.append({"id":source["id"]+":figure-torque:"+str(len(records)),
+                            "sourceId":source["id"],"figure":figure,"kind":"callout",
+                            "callout":label.upper(),"evidence":value,"unitLegend":units,
+                            "values":values,"references":refs,"fastener":None,
+                            "applicabilityEvidence":figure["caption"],
+                            "review":"candidate","executionEnabled":False})
+    return records
+
+
 def write_json(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
     path.write_text(json.dumps(value,ensure_ascii=False,separators=(",",":"))+"\n",encoding="utf-8")
@@ -546,6 +597,10 @@ def build(root,out,revision):
         for p in pages:
             source,tables,passages,issues=parse_page(p,vehicle,manual,ids)
             counts["pages"]+=1
+            for figure_record in source.get("figureTorqueRecords",[]):
+                counts["figure_torque_"+figure_record["kind"].replace("-","_")]+=1
+                if figure_record.get("values"): counts["figure_torque_callouts_with_values"]+=1
+                if figure_record.get("references"): counts["figure_torque_callouts_with_references"]+=1
             if "diagnostic" in source:
                 diag=source["diagnostic"]
                 counts["diagnostic_sources"]+=1

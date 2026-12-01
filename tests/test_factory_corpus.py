@@ -132,6 +132,19 @@ class TestFactoryCorpus(unittest.TestCase):
         self.assertEqual([m["technicalRecordId"] for m in matches],["1"])
         self.assertFalse(matches[0]["executionEnabled"])
         self.assertEqual(operation_candidates(["Nut"],records),[])
+    def test_figure_torque_variant_isolation(self):
+        html=HTML.replace("Torque Specifications</span>","Rear Brake</span>").replace("Subsystem","Component With Torque Specifications").replace("<table>",'<div class="imageHolder" id="figure-a"><span class="imageCaption">Model A</span><img src="../images/a.gif"></div><p>Tightening torque: N.m (kgf-m, ft-lb)</p><p>T1: 10 (1.0, 7.4)</p><div class="imageHolder" id="figure-b"><span class="imageCaption">Model B</span><img src="../images/b.gif"></div><p>Tightening torque: N.m (kgf-m, ft-lb)</p><p>T1: 20 (2.0, 14.8)</p><p>T: Refer to <a href="../pages/2.html">Installation</a>.</p><div class="imageHolder" id="figure-c"><img src="../images/c.gif"></div><p>T1: 30 (3.0, 22.1)</p><table>',1)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/"pages").mkdir(); p=root/"pages/1.html"; p.write_text(html)
+            s,_,_,_=parse_page(p,"example",root,{1,2})
+            records=s["figureTorqueRecords"]
+            callouts=[r for r in records if r["kind"]=="callout"]
+            self.assertEqual(len(callouts),3)
+            self.assertEqual([r["values"][0]["value"] for r in callouts if r["values"]],[10,20])
+            self.assertNotEqual(callouts[0]["figure"]["figureId"],callouts[1]["figure"]["figureId"])
+            self.assertEqual(callouts[1]["applicabilityEvidence"],"Model B")
+            self.assertEqual(callouts[2]["references"][0]["targetId"],"example:page:2")
+            self.assertTrue(all(not r["executionEnabled"] for r in records))
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))
