@@ -30,6 +30,23 @@ class TestFactoryCorpus(unittest.TestCase):
                 self.assertEqual(v["counts"]["pages"],2)
                 self.assertEqual(v["counts"]["exact_table_alias_groups"],1)
             with self.assertRaises(ValueError): build(root,root/"out","a"*40)
+    def test_ordered_procedure_evidence(self):
+        html=HTML.replace("Torque Specifications","Installation").replace("<table>",'<ol class="ARABICNUM"><li><a name="step"></a>First<ol class="LOWERALPHA"><li>Substep<div class="NOTE">NOTE: example</div><img src="../images/a.gif"></li></ol><a href="#step">Repeat</a></li><li>Second</li></ol><table>',1)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/"pages").mkdir(); p=root/"pages/1.html"; p.write_text(html)
+            s,_,_,_=parse_page(p,"example",root,{1,2})
+            proc=s["procedure"]
+            self.assertEqual(proc["orderedItems"],3)
+            self.assertFalse(proc["executionEnabled"])
+            def flatten(nodes):
+                for n in nodes:
+                    yield n
+                    yield from flatten(n.get("children",[]))
+            nodes=list(flatten(proc["blocks"]))
+            self.assertEqual(sum(n["kind"]=="ordered-list" for n in nodes),2)
+            self.assertTrue(any(n["kind"]=="precaution" for n in nodes))
+            self.assertTrue(any(n.get("href")=="#step" and n.get("targetExists") for n in nodes))
+            self.assertTrue(any(n["kind"]=="illustration" and not n["assetExists"] for n in nodes))
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))

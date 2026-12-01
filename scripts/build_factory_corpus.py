@@ -34,6 +34,50 @@ def relative_target(href, folder):
     if p==".." or p.startswith("../") or p.startswith("/") or "\\" in p:
         return None
     return p
+
+def extract_procedure(main, source, manual_root, page_ids):
+    """Preserve ordered source evidence; containment is not verified applicability."""
+    if not re.match(r"^Repair and Diagnosis", source["breadcrumbs"][4] if len(source["breadcrumbs"]) > 4 else ""):
+        return None
+    operation = source["breadcrumbs"][-1] if source["breadcrumbs"] else source["title"]
+    if not re.search(r"\b(removal|installation|disassembly|reassembly|assembly|inspection|adjustment|replacement|procedure|bleeding|diagnos(?:is|tic)|testing|overhaul)\b", operation, re.I):
+        return None
+    def encode(node, path):
+        from bs4 import NavigableString, Tag
+        if isinstance(node, NavigableString):
+            return {"kind":"text","text":str(node)}
+        if not isinstance(node, Tag) or node.name in ("script","style"):
+            return None
+        kind = {"ol":"ordered-list","ul":"unordered-list","li":"item","img":"illustration","a":"reference","table":"table"}.get(node.name,"block")
+        classes = node.get("class",[])
+        if set(classes) & {"WARNING","CAUTION","NOTICE","NOTE","HINT"}:
+            kind="precaution"
+        row={"kind":kind,"tag":node.name,"id":source["id"]+":dom:"+path}
+        for key in ("id","name","class","start","value","type","rowspan","colspan","alt"):
+            if node.has_attr(key): row.setdefault("attributes",{})[key]=node[key]
+        if node.name=="img":
+            target=relative_target(node.get("src",""),"pages")
+            row["assetPath"]=target
+            row["assetExists"]=bool(target and (manual_root/target).is_file())
+        if node.name=="a" and node.has_attr("href"):
+            href=node["href"]; u=urlsplit(href)
+            target=relative_target(href,"pages")
+            match=re.fullmatch(r"pages/(\d+)\.html?",target or "",re.I)
+            row["href"]=href
+            row["anchor"]=unquote(u.fragment)
+            if match:
+                n=int(match.group(1)); row["targetId"]=source_id(source["id"].split(":")[0],n);row["targetExists"]=n in page_ids
+            elif not u.path and not u.scheme and not u.netloc and u.fragment:
+                row["targetId"]=source["id"]
+                row["targetExists"]=bool(main.find(id=unquote(u.fragment)) or main.find(attrs={"name":unquote(u.fragment)}))
+        row["children"]=[v for i,c in enumerate(node.children) if (v:=encode(c,path+"."+str(i))) is not None]
+        return row
+    blocks=[v for i,c in enumerate(main.children) if (v:=encode(c,str(i))) is not None]
+    return {"id":source["id"]+":procedure","sourceId":source["id"],"operation":operation,
+            "scope":source["scope"],"review":"candidate","executionEnabled":False,
+            "blocks":blocks,"orderedItems":sum(li.find_parent("ol") is not None and li.parent.name=="ol" for li in main.find_all("li"))}
+
+
 def parse_page(path, vehicle, manual_root, page_ids):
     raw=path.read_bytes()
     page=int(path.stem)
@@ -107,6 +151,8 @@ def parse_page(path, vehicle, manual_root, page_ids):
         if node.name=="span" and node.find_parent(["li","p","div"]): continue
         passages.append({"id":f"{sid}:passage:{i}","sourceId":sid,"kinds":kinds,
                          "text":value,"review":"candidate"})
+    procedure=extract_procedure(main,source,manual_root,page_ids)
+    if procedure is not None: source["procedure"]=procedure
     return source,tables,passages,warnings
 
 def write_json(path,value):
@@ -131,6 +177,9 @@ def build(root,out,revision):
         for p in pages:
             source,tables,passages,issues=parse_page(p,vehicle,manual,ids)
             counts["pages"]+=1
+            if "procedure" in source:
+                counts["procedure_candidates"]+=1
+                counts["ordered_procedure_items"]+=source["procedure"]["orderedItems"]
             counts["torque_tables"]+=sum(t["kind"]=="torque-table" for t in tables)
             counts["service_tables"]+=sum(t["kind"]=="service-table" for t in tables)
             counts["passages"]+=len(passages)
