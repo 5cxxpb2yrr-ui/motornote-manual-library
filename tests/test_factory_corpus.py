@@ -156,6 +156,18 @@ class TestFactoryCorpus(unittest.TestCase):
         self.assertEqual(a[0]["toleranceDegrees"],5)
         self.assertIsNone(comparable_nm(torque_values("10 N*m then 20 N*m"),"10 N*m then 20 N*m"))
         self.assertEqual(comparable_nm(torque_values("10 N*m"),"10 N*m"),10)
+    def test_factory_criteria_and_next_sibling(self):
+        html=HTML.replace("Torque Specifications","Diagnostic Procedure").replace("<table>",'<ol><li><span>CHECK SAMPLE</span><ol><li>Measure resistance.<table><tr><th>Specified Condition</th></tr><tr><td>Below 1 ohm</td></tr></table></li></ol><p>NG: Repair sample.</p><div class="imageHolder"></div><p>OK: Go to Next Step</p></li><li>Inspect next sample.</li></ol><table>',1)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/"pages").mkdir(); p=root/"pages/1.html"; p.write_text(html)
+            s,_,_,_=parse_page(p,"example",root,{1,2})
+            dec=s["diagnostic"]["decisions"]
+            self.assertEqual(len(dec),1)
+            self.assertIsNone(dec[0]["question"])
+            self.assertTrue(any(c["kind"]=="factory-table" and "Below 1 ohm" in c["text"] for c in dec[0]["criteria"]))
+            self.assertEqual([b["label"] for b in dec[0]["branches"]],["ng","ok"])
+            self.assertIn("candidateNextStepId",dec[0]["branches"][1])
+            self.assertNotIn("candidateNextStepId",dec[0]["branches"][0])
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))

@@ -311,26 +311,63 @@ def extract_diagnostics(main,source,page_ids):
         def text_of(n):
             return clean(" ".join(x.get("text","") for x in descendants(n) if x["kind"]=="text"))
         def inspect(n):
-            # Only adjacent direct paragraphs within this ordered step can form a group.
-            # Do not treat nested steps or unrelated notes as the parent's answer.
-            question=None; group=None
+            # Keep test criteria separate from literal questions; Scion uses
+            # commands and expected-result tables rather than question marks.
+            question=None; group=None; criteria=[]; title=None
+            siblings=step_siblings.get(n["id"],[])
+            def capture_tests(node):
+                for x in descendants(node):
+                    if x.get("tag")=="table":
+                        headers=[text_of(c) for c in descendants(x) if c.get("tag")=="th"]
+                        if any(re.search(r"specified condition|standard|expected|proceed to|result",h,re.I) for h in headers):
+                            criteria.append({"kind":"factory-table","evidenceAnchor":x["id"],"headers":headers,"text":text_of(x)})
+                if node.get("tag")=="ol":
+                    for x in node.get("children",[]):
+                        if x.get("tag")!="li": continue
+                        parts=[text_of(c) for c in x.get("children",[]) if c["kind"]=="text" or c.get("tag") in ("span","p")]
+                        value=clean(" ".join(parts))
+                        if re.match(r"^(check|inspect|measure|confirm|verify|read|observe|proceed)\b",value,re.I):
+                            criteria.append({"kind":"test-instruction","evidenceAnchor":x["id"],"text":value})
             for child in n.get("children",[]):
                 if child["kind"]=="text" and not child["text"].strip(): continue
+                if child.get("tag")=="span" and not title:
+                    title={"text":text_of(child),"evidenceAnchor":child["id"]}
+                if child.get("tag")=="ol":
+                    capture_tests(child)
+                    question=None; group=None; continue
+                if child.get("tag")=="div" and "imageHolder" in child.get("attributes",{}).get("class",[]):
+                    continue
                 if child.get("tag")!="p":
                     question=None; group=None; continue
                 value=text_of(child); match=BRANCH_LABEL.match(value)
+                if not match and any(c["kind"]=="factory-table" and any("proceed to" in h.lower() for h in c.get("headers",[])) for c in criteria):
+                    match=re.match(r"^([A-Z])\s*[:：]",value)
                 if match:
                     if group is None:
                         group={"id":child["id"]+":decision","stepId":n["id"],
-                               "question":question,"branches":[],"review":"candidate"}
+                               "question":question,"testTitle":title,"criteria":list(criteria),
+                               "branches":[],"review":"candidate"}
                         result["decisions"].append(group)
                     refs=[{k:x[k] for k in ("href","anchor","targetId","targetExists") if k in x}
                           for x in descendants(child) if x["kind"]=="reference" and "href" in x]
-                    group["branches"].append({"label":match.group(1).lower(),"evidence":value,
-                        "evidenceAnchor":child["id"],"references":refs})
+                    branch={"label":match.group(1).lower(),"evidence":value,
+                            "evidenceAnchor":child["id"],"references":refs}
+                    if not refs and re.fullmatch(r"(?:yes|no|ok|ng|pass|fail|[a-z])\s*:\s*go to (?:the )?next step[. ]*",value,re.I) and n["id"] in siblings:
+                        i=siblings.index(n["id"])
+                        if i+1<len(siblings):
+                            branch["candidateNextStepId"]=siblings[i+1]
+                    group["branches"].append(branch)
                 else:
                     question={"text":value,"evidenceAnchor":child["id"]} if "?" in value else None
                     group=None
+        step_siblings={}
+        def collect_lists(nodes):
+            for x in nodes:
+                if x["kind"]=="ordered-list":
+                    ids=[c["id"] for c in x.get("children",[]) if c["kind"]=="item"]
+                    for sid in ids: step_siblings[sid]=ids
+                collect_lists(x.get("children",[]))
+        collect_lists(proc["blocks"])
         walk(proc["blocks"])
     return result
 
@@ -553,9 +590,14 @@ def validate_relationships(dest, shards, vehicle):
             for d in diag["decisions"]:
                 if not proc or d["stepId"] not in proc[1]:
                     raise ValueError("Dangling diagnostic step")
-                if not d["question"]: issue("decision_question_missing",sid,d["id"])
+                if not d["question"]:
+                    if d.get("criteria"): counts["decisions_with_factory_test_criteria"]+=1
+                    else: issue("decision_question_missing",sid,d["id"])
                 for b in d["branches"]:
-                    if not b["references"]: issue("text_only_branch",sid,b["evidenceAnchor"])
+                    if b.get("candidateNextStepId"):
+                        if b["candidateNextStepId"] not in proc[1]: raise ValueError("Dangling next-step candidate")
+                        counts["diagnostic_next_step_candidates"]+=1
+                    elif not b["references"]: issue("text_only_branch",sid,b["evidenceAnchor"])
                     for ref in b["references"]: reference(sid,b["evidenceAnchor"],ref)
             for table in diag["tables"]:
                 for i,cells in enumerate(table["rows"]):
