@@ -172,10 +172,37 @@ TORQUE_VALUE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(N\s*[·.*\-]?\s*m|kgf\s
 SST_NUMBER = re.compile(r"\b\d{5}-\d{5}\b")
 MATERIAL = re.compile(r"\b(?:coolant|brake fluid|engine oil|gear oil|transmission fluid|grease|sealant|adhesive|lubricant|solvent)\b",re.I)
 REPLACEMENT = re.compile(r"\b(?:install|use|replace|renew)\b.{0,100}\bnew\b|\bnon[- ]reusable\b|\bdo not reuse\b",re.I)
+
+# Retain expression boundaries; do not turn the upper endpoint into a target.
+TORQUE_RANGE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:[-–—~〜]|to)\s*(\d+(?:\.\d+)?)\s*(N\s*[·.*\-]?\s*m|kgf\s*[·.*\-]?\s*(?:cm|m)|(?:ft|in)\s*[.·*\-]*\s*lb(?:f)?)\b",re.I)
+ANGLE_VALUE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*°(?:\s*±\s*(\d+(?:\.\d+)?)\s*°?)?")
+def torque_ranges(text):
+    result=[]
+    for m in TORQUE_RANGE.finditer(text):
+        lo,hi=float(m[1]),float(m[2])
+        result.append({"minimum":lo,"maximum":hi,"unitOriginal":m[3],"original":m[0],
+                       "span":[m.start(),m.end()],"review":"candidate","executionEnabled":False})
+    return result
+def tightening_angles(text):
+    if not re.search(r"\btighten\w*\b",text,re.I): return []
+    return [{"degrees":float(m[1]),"toleranceDegrees":float(m[2]) if m[2] else None,
+             "original":m[0],"span":[m.start(),m.end()],"review":"candidate","executionEnabled":False}
+            for m in ANGLE_VALUE.finditer(text)]
+def comparable_nm(values, evidence):
+    # Compare only explicit, solitary SI targets without range, angle, variants,
+    # or multiple distinct values. Alternate units are not separate SI targets.
+    if torque_ranges(evidence) or tightening_angles(evidence): return None
+    if re.search(r"\b(?:hybrid|model|except|stage|step|then|initial|final|temporarily)\b",evidence,re.I): return None
+    nm=[v["value"] for v in values if v["unit"]=="N·m"]
+    return nm[0] if len(nm)==1 else None
+
+
 def torque_values(value):
     units={"nm":("N·m",1),"kgfcm":("kgf·cm",0.0980665),"kgfm":("kgf·m",9.80665),"ftlbf":("ft·lbf",1.355817948),"inlbf":("in·lbf",0.112984829)}
     result=[]
+    range_spans=[r["span"] for r in torque_ranges(value)]
     for m in TORQUE_VALUE.finditer(value):
+        if any(m.start()<end and m.end()>start for start,end in range_spans): continue
         key=re.sub(r"[^a-z]","",m[2].lower())
         unit,factor=units[key]
         number=float(m[1])
@@ -208,8 +235,12 @@ def normalize_technical(source,tables):
         step=node["id"]
         value=clean(own_text(node))
         values=torque_values(value)
-        if values and TORQUE.search(value):
-            emit("torque",step,value,step,values=values,fastener=None,applicability=None)
+        ranges=torque_ranges(value)
+        angles=tightening_angles(value)
+        if (values or ranges) and TORQUE.search(value):
+            emit("torque",step,value,step,values=values,ranges=ranges,fastener=None,applicability=None)
+        if angles:
+            emit("tightening-angle",step,value,step,angles=angles,fastener=None,applicability=None)
         if SST.search(value):
             numbers=list(dict.fromkeys(SST_NUMBER.findall(value)))
             emit("tool",step,value,step,toolNumbers=numbers)
@@ -336,21 +367,24 @@ def normalize_table_row(table,index,grid=None):
                 vals=torque_values("1 "+label)
                 if len(vals)==1 and clean(vals[0]["original"])==clean("1 "+label):
                     headers[col]=vals[0]["unit"]
-    labels=[]; values=[]; origins=set()
+    labels=[]; values=[]; ranges=[]; origins=set()
     for col,entry in enumerate(row):
         if not entry: continue
         cell=entry["cell"]; origin=tuple(entry["origin"])
         if cell["header"] or origin in origins: continue
         origins.add(origin)
         raw=cell["text"]
-        if col in headers or torque_values(raw):
+        if col in headers or torque_values(raw) or torque_ranges(raw):
+            range_text=raw
+            if col in headers and not torque_ranges(raw): range_text=raw+" "+headers[col]
+            ranges.extend(dict(v,cell=list(origin),cellOriginal=raw) for v in torque_ranges(range_text))
             parsed=torque_values(raw)
             if not parsed and col in headers and re.fullmatch(r"\d+(?:\.\d+)?",raw):
                 parsed=torque_values(raw+" "+headers[col])
             for v in parsed:
                 values.append({"value":v["value"],"unit":v["unit"],"convertedNm":v["convertedNm"],"cell":list(origin),"original":raw})
         elif raw: labels.append(raw)
-    return {"labels":labels,"values":values,"review":"candidate","executionEnabled":False}
+    return {"labels":labels,"values":values,"ranges":ranges,"review":"candidate","executionEnabled":False}
 
 SCOPE_STOP={"torque","specifications","specification","service","data","system","assembly","subassembly","sub","of","the","and","at","with","without","bolt","nut","bolts","nuts","part","tightened","installation","removal"}
 def scope_tokens(value):
@@ -492,10 +526,20 @@ def validate_relationships(dest, shards, vehicle):
                     if candidates: status="table-context-candidate"
                 ops=operation_candidates(normalized["labels"],inline_by_system.get(sources[sid][0].casefold(),[]) if sources[sid] else [],table["context"]) if normalized else []
                 if ops:
+                    # Disagreement is a review signal, never choose a winning value.
+                    target_nm=comparable_nm(normalized["values"]," ".join(normalized["labels"])) if not normalized["ranges"] else None
+                    by_id={record["id"]:record for record in inline_by_system.get(sources[sid][0].casefold(),[])} if sources[sid] else {}
+                    for op in ops:
+                        rec=by_id[op["technicalRecordId"]]
+                        other_nm=comparable_nm(rec["values"],rec["evidence"])
+                        if target_nm is not None and other_nm is not None:
+                            op["comparison"]={"tableNm":target_nm,"inlineNm":other_nm,"status":"discrepancy-candidate" if abs(target_nm-other_nm)>max(0.5,0.02*max(target_nm,other_nm)) else "within-comparison-tolerance"}
+                            if op["comparison"]["status"]=="discrepancy-candidate": counts["torque_discrepancy_candidates"]+=1
                     counts["torque_rows_with_operation_candidates"]+=1
                     if len(ops)>1: counts["torque_rows_with_ambiguous_operations"]+=1
                     candidates=sorted(set(candidates)|{o["procedureId"] for o in ops})
                     status="operation-evidence-candidate"
+                if normalized and normalized["ranges"]: counts["torque_rows_with_ranges"]+=1
                 if normalized and normalized["values"]: counts["torque_rows_with_normalized_values"]+=1
                 if status=="table-context-candidate": counts["torque_rows_with_context_candidates"]+=1
                 links.append({"sourceId":sid,"recordId":rid,"candidateProcedureIds":candidates,

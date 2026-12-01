@@ -145,6 +145,17 @@ class TestFactoryCorpus(unittest.TestCase):
             self.assertEqual(callouts[1]["applicabilityEvidence"],"Model B")
             self.assertEqual(callouts[2]["references"][0]["targetId"],"example:page:2")
             self.assertTrue(all(not r["executionEnabled"] for r in records))
+    def test_torque_range_and_angle_preservation(self):
+        from build_factory_corpus import torque_values, torque_ranges, tightening_angles, comparable_nm
+        text="Tighten: 12–18 N*m"
+        self.assertEqual(torque_values(text),[])
+        self.assertEqual(torque_ranges(text)[0]["minimum"],12)
+        self.assertEqual(torque_ranges(text)[0]["maximum"],18)
+        a=tightening_angles("Tightening angle: 60°±5°")
+        self.assertEqual(a[0]["degrees"],60)
+        self.assertEqual(a[0]["toleranceDegrees"],5)
+        self.assertIsNone(comparable_nm(torque_values("10 N*m then 20 N*m"),"10 N*m then 20 N*m"))
+        self.assertEqual(comparable_nm(torque_values("10 N*m"),"10 N*m"),10)
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))
