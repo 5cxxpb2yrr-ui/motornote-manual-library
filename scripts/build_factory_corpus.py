@@ -153,7 +153,76 @@ def parse_page(path, vehicle, manual_root, page_ids):
                          "text":value,"review":"candidate"})
     procedure=extract_procedure(main,source,manual_root,page_ids)
     if procedure is not None: source["procedure"]=procedure
+    source["technicalRecords"]=normalize_technical(source,tables)
     return source,tables,passages,warnings
+
+
+# Candidate normalization deliberately retains complete evidence and does not
+# infer a fastener, required replacement, applicability, or torque range.
+TORQUE_VALUE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(N\s*[·.*\-]?\s*m|kgf\s*[·.*\-]?\s*(?:cm|m)|(?:ft|in)\s*[.·*\-]*\s*lbf)\b",re.I)
+SST_NUMBER = re.compile(r"\b\d{5}-\d{5}\b")
+MATERIAL = re.compile(r"\b(?:coolant|brake fluid|engine oil|gear oil|transmission fluid|grease|sealant|adhesive|lubricant|solvent)\b",re.I)
+REPLACEMENT = re.compile(r"\b(?:install|use|replace|renew)\b.{0,100}\bnew\b|\bnon[- ]reusable\b|\bdo not reuse\b",re.I)
+def torque_values(value):
+    units={"nm":("N·m",1),"kgfcm":("kgf·cm",0.0980665),"kgfm":("kgf·m",9.80665),"ftlbf":("ft·lbf",1.355817948),"inlbf":("in·lbf",0.112984829)}
+    result=[]
+    for m in TORQUE_VALUE.finditer(value):
+        key=re.sub(r"[^a-z]","",m[2].lower())
+        unit,factor=units[key]
+        number=float(m[1])
+        result.append({"value":number,"unit":unit,"convertedNm":round(number*factor,6),"original":m[0],"span":[m.start(),m.end()]})
+    return result
+
+def normalize_technical(source,tables):
+    records=[]
+    proc=source.get("procedure")
+    def emit(kind,anchor,evidence,step=None,**extra):
+        records.append({"id":source["id"]+":technical:"+str(len(records)), "sourceId":source["id"],
+                        "kind":kind,"evidenceAnchor":anchor,"evidence":evidence,
+                        "procedureId":proc["id"] if proc and step else None,
+                        "stepId":step,"association":"dom-containment" if step else "source-only",
+                        "review":"candidate","executionEnabled":False,**extra})
+    def own_text(node):
+        if node["kind"]=="text": return node["text"]
+        if node["kind"] in ("ordered-list","unordered-list","illustration","table","precaution"): return ""
+        return " ".join(own_text(c) for c in node.get("children",[]))
+    def inspect(node,step=None):
+        # A nested ordered item starts a new scope. Never inherit a sibling's values.
+        if node["kind"]=="ordered-list":
+            for c in node.get("children",[]):
+                if c["kind"]=="item": inspect_step(c)
+                else: inspect(c,step)
+            return
+        if node["kind"]=="table": return
+        for c in node.get("children",[]): inspect(c,step)
+    def inspect_step(node):
+        step=node["id"]
+        value=clean(own_text(node))
+        values=torque_values(value)
+        if values and TORQUE.search(value):
+            emit("torque",step,value,step,values=values,fastener=None,applicability=None)
+        if SST.search(value):
+            numbers=list(dict.fromkeys(SST_NUMBER.findall(value)))
+            emit("tool",step,value,step,toolNumbers=numbers)
+        if MATERIAL.search(value):
+            emit("consumable",step,value,step,mentions=list(dict.fromkeys(m.group(0) for m in MATERIAL.finditer(value))),quantity=None)
+        if REPLACEMENT.search(value):
+            emit("replacement-part",step,value,step,required=None)
+        for c in node.get("children",[]): inspect(c,step)
+    if proc:
+        for node in proc["blocks"]: inspect(node)
+    # Preserve original row and cell spans. Numeric-only cells require header
+    # reconciliation; do not assign units or operations from neighboring rows.
+    for table in tables:
+        if table["kind"]!="torque-table": continue
+        for i,row in enumerate(table["rows"]):
+            if all(c["header"] for c in row): continue
+            value=clean(" ".join(c["text"] for c in row))
+            if not re.search(r"\d",value): continue
+            emit("torque-table-row",table["id"]+":row:"+str(i),value,
+                 tableId=table["id"],rowIndex=i,cells=row,values=torque_values(value),
+                 fastener=None,applicability=None)
+    return records
 
 def write_json(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -177,6 +246,9 @@ def build(root,out,revision):
         for p in pages:
             source,tables,passages,issues=parse_page(p,vehicle,manual,ids)
             counts["pages"]+=1
+            for record in source.get("technicalRecords",[]):
+                counts["technical_"+record["kind"].replace("-","_")]+=1
+                if record["stepId"]: counts["step_linked_technical_candidates"]+=1
             if "procedure" in source:
                 counts["procedure_candidates"]+=1
                 counts["ordered_procedure_items"]+=source["procedure"]["orderedItems"]

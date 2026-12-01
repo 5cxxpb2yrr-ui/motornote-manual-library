@@ -47,6 +47,23 @@ class TestFactoryCorpus(unittest.TestCase):
             self.assertTrue(any(n["kind"]=="precaution" for n in nodes))
             self.assertTrue(any(n.get("href")=="#step" and n.get("targetExists") for n in nodes))
             self.assertTrue(any(n["kind"]=="illustration" and not n["assetExists"] for n in nodes))
+    def test_technical_records_keep_step_scope(self):
+        html=HTML.replace("Torque Specifications","Installation").replace("<table>",'<ol><li>Install assembly<ol><li>Install a new gasket.<p>Torque: 11 N*m (8 ft.*lbf)</p></li></ol></li><li>Install pulley<p>SST 09960-10010</p><p>Torque: 15 N*m</p></li><li>Add coolant.</li></ol><table>',1)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/"pages").mkdir(); p=root/"pages/1.html"; p.write_text(html)
+            s,_,_,_=parse_page(p,"example",root,{1,2})
+            records=s["technicalRecords"]
+            torque=[r for r in records if r["kind"]=="torque"]
+            self.assertEqual(len(torque),2)
+            self.assertEqual([r["values"][0]["value"] for r in torque],[11,15])
+            self.assertNotEqual(torque[0]["stepId"],torque[1]["stepId"])
+            self.assertEqual(torque[0]["values"][1]["unit"],"ft·lbf")
+            tool=next(r for r in records if r["kind"]=="tool")
+            self.assertEqual(tool["stepId"],torque[1]["stepId"])
+            self.assertEqual(tool["toolNumbers"],["09960-10010"])
+            self.assertTrue(any(r["kind"]=="replacement-part" and r["required"] is None for r in records))
+            self.assertTrue(any(r["kind"]=="consumable" for r in records))
+            self.assertTrue(all(not r["executionEnabled"] for r in records))
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))
