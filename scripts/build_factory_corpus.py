@@ -342,9 +342,9 @@ def normalize_table_row(table,index,grid=None):
         if cell["header"] or origin in origins: continue
         origins.add(origin)
         raw=cell["text"]
-        if col in headers:
+        if col in headers or torque_values(raw):
             parsed=torque_values(raw)
-            if not parsed and re.fullmatch(r"\d+(?:\.\d+)?",raw):
+            if not parsed and col in headers and re.fullmatch(r"\d+(?:\.\d+)?",raw):
                 parsed=torque_values(raw+" "+headers[col])
             for v in parsed:
                 values.append({"value":v["value"],"unit":v["unit"],"convertedNm":v["convertedNm"],"cell":list(origin),"original":raw})
@@ -373,10 +373,46 @@ def torque_scope_candidates(scope,context,label,scope_index):
     return sorted(set(matches))
 
 
+
+FASTENER_WORDS={"bolt","nut","screw","plug","stud","fastener","union"}
+def operation_words(value):
+    words=re.findall(r"[a-z0-9]+",value.casefold())
+    return {{"bolts":"bolt","nuts":"nut","screws":"screw","plugs":"plug","studs":"stud"}.get(w,w) for w in words}
+def sst_condition(value):
+    if re.search(r"\bwithout\s+(?:using\s+)?SST\b",value,re.I): return "without"
+    if re.search(r"\b(?:with|using)\s+SST\b",value,re.I): return "with"
+    return None
+def operation_candidates(labels,records,context=""):
+    """Lexical evidence only. Never match by torque magnitude."""
+    label=" ".join(labels)
+    words=operation_words(label)
+    fasteners=words & FASTENER_WORDS
+    identity=words-SCOPE_STOP-FASTENER_WORDS-{"sst","using"}
+    if not fasteners or not identity: return []
+    condition=sst_condition(label)
+    sides={"front","rear","left","right","lh","rh"}
+    matches=[]
+    for record in records:
+        evidence=record["evidence"]
+        tokens=operation_words(evidence)
+        if not fasteners<=tokens or not identity<=tokens: continue
+        if not re.search(r"\b(?:install|tighten|torque|secure)\w*\b",evidence,re.I): continue
+        if condition!=sst_condition(evidence): continue
+        relevant=(words|operation_words(context)) & sides
+        actual=(tokens|operation_words(record.get("scopeText",""))) & sides
+        if relevant and not relevant<=actual: continue
+        if any(a in relevant and b in actual for a,b in (("front","rear"),("rear","front"),("left","right"),("right","left"),("lh","rh"),("rh","lh"))): continue
+        matches.append({"stepId":record["stepId"],"procedureId":record["procedureId"],
+                        "technicalRecordId":record["id"],"matchedWords":sorted(identity|fasteners),
+                        "sstCondition":condition,"review":"candidate","executionEnabled":False})
+    return matches
+
+
 def validate_relationships(dest, shards, vehicle):
     """Audit generated relationships without promoting candidate evidence."""
     sources={}; procedures={}; anchors=defaultdict(set); scopes=defaultdict(list)
     counts=Counter(); issues=[]; links=[]; dtcs=defaultdict(list)
+    inline_by_system=defaultdict(list)
     def rows():
         for shard in shards:
             if shard["path"].startswith("evidence-"):
@@ -395,6 +431,9 @@ def validate_relationships(dest, shards, vehicle):
         sources[sid]=tuple(s["scope"])
         anchors[sid].update(s.get("anchors",[]))
         anchors[sid].update(unquote(a) for a in s.get("anchors",[]))
+        for record in s.get("technicalRecords",[]):
+            if s["scope"] and record["kind"]=="torque" and record["stepId"]:
+                inline_by_system[s["scope"][0].casefold()].append(dict(record,scopeText=" ".join(s["scope"])))
         proc=s.get("procedure")
         if proc:
             steps=set(); nodes=set()
@@ -450,10 +489,16 @@ def validate_relationships(dest, shards, vehicle):
                 if not candidates:
                     candidates=torque_scope_candidates(sources[sid],table["context"]," ".join(normalized["labels"]) if normalized else t["evidence"],scope_index)
                     if candidates: status="table-context-candidate"
+                ops=operation_candidates(normalized["labels"],inline_by_system.get(sources[sid][0].casefold(),[]) if sources[sid] else [],table["context"]) if normalized else []
+                if ops:
+                    counts["torque_rows_with_operation_candidates"]+=1
+                    if len(ops)>1: counts["torque_rows_with_ambiguous_operations"]+=1
+                    candidates=sorted(set(candidates)|{o["procedureId"] for o in ops})
+                    status="operation-evidence-candidate"
                 if normalized and normalized["values"]: counts["torque_rows_with_normalized_values"]+=1
                 if status=="table-context-candidate": counts["torque_rows_with_context_candidates"]+=1
                 links.append({"sourceId":sid,"recordId":rid,"candidateProcedureIds":candidates,
-                              "normalizedRow":normalized,"status":status})
+                              "normalizedRow":normalized,"operationCandidates":ops,"status":status})
                 counts["torque_rows_with_scope_candidates" if candidates else "torque_rows_without_scope_candidates"]+=1
             if t["kind"] in ("torque","torque-table-row") and not t.get("fastener"):
                 issue("fastener_needs_review",sid,rid)

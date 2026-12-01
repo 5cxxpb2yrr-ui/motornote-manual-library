@@ -120,6 +120,18 @@ class TestFactoryCorpus(unittest.TestCase):
             s,_,_,_=parse_page(p,"example",root,{1,2})
             self.assertIn("Brake%20System/",s["anchors"])
             self.assertNotIn("procedure",s)
+    def test_fastener_operation_candidates(self):
+        from build_factory_corpus import operation_candidates
+        def rec(i,text,scope="Rear brake"):
+            return {"id":str(i),"stepId":"step"+str(i),"procedureId":"proc"+str(i),"evidence":text,"scopeText":scope}
+        records=[rec(1,"Tighten brake line union nut using SST. Torque: 14 N*m"),
+                 rec(2,"Tighten brake line union nut without SST. Torque: 14 N*m"),
+                 rec(3,"Tighten brake line union nut using SST. Torque: 14 N*m","Front brake"),
+                 rec(4,"Tighten wheel nut using SST. Torque: 14 N*m")]
+        matches=operation_candidates(["Brake line union nut","with SST"],records,"Rear brake torque specifications")
+        self.assertEqual([m["technicalRecordId"] for m in matches],["1"])
+        self.assertFalse(matches[0]["executionEnabled"])
+        self.assertEqual(operation_candidates(["Nut"],records),[])
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))
