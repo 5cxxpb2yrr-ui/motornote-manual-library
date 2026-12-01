@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Build vehicle-isolated V22 evidence corpus from the existing source HTML.
+All extracted associations are candidates, not approved repair instructions.
+"""
+import argparse
+from collections import defaultdict, Counter
+import hashlib
+import json
+from pathlib import Path
+import posixpath
+import re
+from urllib.parse import unquote, urlsplit
+from bs4 import BeautifulSoup
+
+MANUALS = {
+    "scion-xb": "scion-service-manual/2006 Scion xB Standard",
+    "subaru-crosstrek": "subaru-service-manual/2019 Subaru Crosstrek Limited",
+}
+TORQUE = re.compile(r"\btorque\b|tightening\s+(?:torque|specification)", re.I)
+UNIT = re.compile(r"\b(?:N\s*[·.*\-]?\s*m|kgf\s*[·.*\-]?\s*(?:cm|m)|(?:ft|in)\s*[.·*\-]?\s*(?:lbf|lbs?))\b", re.I)
+NUM_UNIT = re.compile(r"\d+(?:\.\d+)?\s*(?:N\s*[·.*\-]?\s*m|kgf\s*[·.*\-]?\s*(?:cm|m)|(?:ft|in)\s*[.·*\-]?\s*(?:lbf|lbs?))\b", re.I)
+SST = re.compile(r"\bSST\b|special\s+service\s+tool|special\s+tool", re.I)
+def clean(s):
+    return " ".join(s.split())
+def digest(v):
+    return hashlib.sha256(json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+def source_id(vehicle,page):
+    return f"{vehicle}:page:{page}"
+def relative_target(href, folder):
+    u=urlsplit(href)
+    if u.scheme or u.netloc or not u.path:
+        return None
+    p=posixpath.normpath(posixpath.join(folder,unquote(u.path)))
+    if p==".." or p.startswith("../") or p.startswith("/") or "\\" in p:
+        return None
+    return p
+def parse_page(path, vehicle, manual_root, page_ids):
+    raw=path.read_bytes()
+    page=int(path.stem)
+    sid=source_id(vehicle,page)
+    soup=BeautifulSoup(raw,"lxml")
+    main=soup.select_one("div.main")
+    heading=(main or soup).find("h1")
+    crumbs=[clean(x.get_text(" ",strip=True)) for x in soup.select(".breadcrumb-part")]
+    title=clean(heading.get_text(" ",strip=True)) if heading else ""
+    scope=crumbs[5:-1] if len(crumbs)>5 else []
+    source={"id":sid,"page":page,"path":path.relative_to(manual_root).as_posix(),
+            "sha256":hashlib.sha256(raw).hexdigest(),"title":title,"breadcrumbs":crumbs,
+            "scope":scope,"review":"candidate","links":[],"diagrams":[]}
+    tables=[]; passages=[]; warnings=[]
+    if main is None or not title:
+        warnings.append({"sourceId":sid,"reason":"missing main content or title"})
+        return source,tables,passages,warnings
+    if b"\xef\xbf\xbd" in raw:
+        warnings.append({"sourceId":sid,"reason":"replacement character in source"})
+    for a in main.find_all("a",href=True):
+        href=a["href"]; target=relative_target(href,"pages")
+        match=re.fullmatch(r"pages/(\d+)\.html?",target or "",re.I)
+        if match:
+            n=int(match.group(1))
+            source["links"].append({"targetId":source_id(vehicle,n),"anchor":urlsplit(href).fragment,
+                                    "label":clean(a.get_text(" ",strip=True)),"targetExists":n in page_ids})
+    for i,img in enumerate(main.find_all("img",src=True)):
+        target=relative_target(img["src"],"pages")
+        if not target or target.startswith("icons/"):
+            continue
+        figure=img.find_parent(["figure"])
+        caption=figure.find("figcaption") if figure else None
+        source["diagrams"].append({"id":f"{sid}:image:{i}","path":target,
+                "label":clean(caption.get_text(" ",strip=True)) if caption else clean(img.get("alt","")),
+                "assetExists":(manual_root/target).is_file(),"calloutReview":"unverified"})
+    for i,t in enumerate(main.find_all("table")):
+        if t.find_parent("table"):
+            continue
+        caption=t.find("caption")
+        previous=t.find_previous(["h2","h3","h4","h5","h6"])
+        context=clean(previous.get_text(" ",strip=True)) if previous else title
+        rows=[]
+        for tr in t.find_all("tr"):
+            if tr.find_parent("table") is not t:
+                continue
+            cells=[{"text":clean(c.get_text(" ",strip=True)),
+                    "header":c.name=="th","rowspan":c.get("rowspan","1"),"colspan":c.get("colspan","1")}
+                    for c in tr.find_all(["td","th"],recursive=False)]
+            if cells: rows.append(cells)
+        flat=" ".join(c["text"] for row in rows for c in row)
+        if not rows: continue
+        is_torque=bool((TORQUE.search(flat) or TORQUE.search(title) or TORQUE.search(context)) and (UNIT.search(flat) or NUM_UNIT.search(flat)))
+        is_service=bool(re.search(r"service data|specifications|fluid capacities|problem symptoms",title,re.I))
+        if not (is_torque or is_service): continue
+        # Exact table aliases are review candidates; never merge individual fasteners by equal values.
+        # Keep cell spans, units, and original row ordering for downstream structured reconciliation.
+        fingerprint=digest([[[c["text"].casefold(),c["rowspan"],c["colspan"]] for c in row] for row in rows])
+        tables.append({"id":f"{sid}:table:{i}","sourceId":sid,"kind":"torque-table" if is_torque else "service-table",
+                       "context":context,"caption":clean(caption.get_text(" ",strip=True)) if caption else "",
+                       "fingerprint":fingerprint,"rows":rows,"review":"candidate"})
+    for i,node in enumerate(main.find_all(["li","p","div","span"])):
+        if node.find_parent("table") or node.find(["li","p","div"]):
+            continue
+        value=clean(node.get_text(" ",strip=True))
+        if not value or len(value)>2000: continue
+        kinds=[]
+        if NUM_UNIT.search(value) and (TORQUE.search(value) or re.search(r"tighten|install|SST",value,re.I)): kinds.append("torque")
+        if SST.search(value): kinds.append("tool")
+        if re.search(r"\b(?:WARNING|CAUTION|NOTICE|NOTE|HINT)\s*:",value): kinds.append("precaution")
+        if not kinds: continue
+        if node.name=="span" and node.find_parent(["li","p","div"]): continue
+        passages.append({"id":f"{sid}:passage:{i}","sourceId":sid,"kinds":kinds,
+                         "text":value,"review":"candidate"})
+    return source,tables,passages,warnings
+
+def write_json(path,value):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_text(json.dumps(value,ensure_ascii=False,separators=(",",":"))+"\n",encoding="utf-8")
+    return {"path":path.name,"sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"bytes":path.stat().st_size}
+
+def build(root,out,revision):
+    if not re.fullmatch(r"[a-f0-9]{40}",revision):
+        raise ValueError("Expected pinned 40-character corpus commit")
+    if out.exists() and any(out.iterdir()):
+        raise ValueError("Output directory must be empty")
+    manifest={"schemaVersion":1,"corpusRevision":revision,"status":"candidate-only","executionEnabled":False,"vehicles":{}}
+    for vehicle,folder in MANUALS.items():
+        manual=root/"manuals"/folder
+        pages=sorted((p for p in (manual/"pages").glob("*.html") if p.stem.isdecimal()),key=lambda p:int(p.stem))
+        if not pages: raise ValueError(f"No pages for {vehicle}")
+        ids={int(p.stem) for p in pages}
+        if len(ids)!=len(pages): raise ValueError(f"Duplicate page IDs for {vehicle}")
+        dest=out/vehicle; groups=defaultdict(list); scopes=defaultdict(list)
+        counts=Counter(); shards=[]; rows=[]; warnings=[]
+        for p in pages:
+            source,tables,passages,issues=parse_page(p,vehicle,manual,ids)
+            counts["pages"]+=1
+            counts["torque_tables"]+=sum(t["kind"]=="torque-table" for t in tables)
+            counts["service_tables"]+=sum(t["kind"]=="service-table" for t in tables)
+            counts["passages"]+=len(passages)
+            counts["diagram_refs"]+=len(source["diagrams"])
+            counts["missing_diagrams"]+=sum(not d["assetExists"] for d in source["diagrams"])
+            counts["broken_page_links"]+=sum(not l["targetExists"] for l in source["links"])
+            counts["source_warnings"]+=len(issues)
+            warnings.extend(issues)
+            if source["scope"]:
+                scopes[tuple(source["scope"])].append(source["id"])
+            for t in tables:
+                if t["kind"]=="torque-table":
+                    groups[t["fingerprint"]].append({"tableId":t["id"],"sourceId":source["id"],"scope":source["scope"]})
+            rows.append({"source":source,"tables":tables,"passages":passages})
+            if len(rows)>=250:
+                shards.append(write_json(dest/f"evidence-{len(shards):04d}.json",rows));rows=[]
+        if rows: shards.append(write_json(dest/f"evidence-{len(shards):04d}.json",rows))
+        alias=[{"fingerprint":k,"members":v,"review":"candidate"} for k,v in sorted(groups.items()) if len(v)>1]
+        scopes_data=[{"scope":list(k),"sourceIds":v} for k,v in sorted(scopes.items())]
+        shards += [write_json(dest/"table-alias-candidates.json",alias),write_json(dest/"component-scope-index.json",scopes_data),write_json(dest/"source-warnings.json",warnings)]
+        counts["exact_table_alias_groups"]=len(alias)
+        counts["component_scopes"]=len(scopes_data)
+        manifest["vehicles"][vehicle]={"manualRoot":folder,"counts":dict(counts),"files":shards}
+        print(vehicle,json.dumps(dict(counts),sort_keys=True),flush=True)
+    write_json(out/"manifest.json",manifest)
+    return manifest
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--root",type=Path,default=Path("."))
+    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--revision",required=True)
+    a=p.parse_args()
+    build(a.root,a.output,a.revision)

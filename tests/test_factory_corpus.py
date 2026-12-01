@@ -1,0 +1,36 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+from build_factory_corpus import parse_page, relative_target, build, MANUALS
+HTML='''<html><div class="header"><span class="breadcrumb-part">Home</span><span class="breadcrumb-part">Example</span><span class="breadcrumb-part">2000</span><span class="breadcrumb-part">Car</span><span class="breadcrumb-part">Repair and Diagnosis</span><span class="breadcrumb-part">Subsystem</span><span class="breadcrumb-part">Torque Specifications</span></div><div class="main"><h1>Torque Specifications</h1><table><tr><th>Part</th><th>N*m</th></tr><tr><td rowspan="2">Example nut</td><td>10</td></tr><tr><td>12</td></tr></table><p>Torque: 10 N*m without SST</p><a href="../pages/2.html#step">Related</a><img src="../images/a.gif"></div></html>'''
+class TestFactoryCorpus(unittest.TestCase):
+    def test_source_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/"pages").mkdir();p=root/"pages/1.html";p.write_text(HTML)
+            s,t,passages,w=parse_page(p,"example",root,{1,2})
+            self.assertEqual(s["links"][0]["targetId"],"example:page:2")
+            self.assertTrue(s["links"][0]["targetExists"])
+            self.assertFalse(s["diagrams"][0]["assetExists"])
+            self.assertEqual(t[0]["kind"],"torque-table")
+            self.assertEqual(t[0]["rows"][1][0]["rowspan"],"2")
+            self.assertIn("torque",passages[0]["kinds"])
+            self.assertEqual(s["scope"],["Subsystem"])
+    def test_both_manuals_isolated_aliases_not_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            for folder in MANUALS.values():
+                p=root/"manuals"/folder/"pages";p.mkdir(parents=True)
+                for n in (1,2): (p/f"{n}.html").write_text(HTML)
+            m=build(root,root/"out","a"*40)
+            self.assertFalse(m["executionEnabled"])
+            self.assertEqual(set(m["vehicles"]),set(MANUALS))
+            for v in m["vehicles"].values():
+                self.assertEqual(v["counts"]["pages"],2)
+                self.assertEqual(v["counts"]["exact_table_alias_groups"],1)
+            with self.assertRaises(ValueError): build(root,root/"out","a"*40)
+    def test_unsafe_links(self):
+        for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
+            self.assertIsNone(relative_target(p,"pages"))
+if __name__=="__main__": unittest.main()
