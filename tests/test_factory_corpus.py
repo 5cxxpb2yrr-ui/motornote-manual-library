@@ -80,6 +80,24 @@ class TestFactoryCorpus(unittest.TestCase):
             self.assertNotEqual(first["stepId"],diag["decisions"][1]["stepId"])
             self.assertEqual(diag["tables"][0]["rows"][1][0]["rowspan"],"2")
             self.assertFalse(diag["executionEnabled"])
+    def test_relationship_report_is_vehicle_isolated(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            html=HTML.replace("Torque Specifications","Installation").replace("<table>",'<ol><li>Install sample<p>Torque: 10 N*m</p></li></ol><table>',1)
+            for folder in MANUALS.values():
+                p=root/"manuals"/folder/"pages"; p.mkdir(parents=True)
+                (p/"1.html").write_text(html)
+                (p/"2.html").write_text(HTML)
+            m=build(root,root/"out","b"*40)
+            for vehicle,v in m["vehicles"].items():
+                self.assertEqual(v["counts"]["validated_sources"],2)
+                self.assertEqual(v["counts"]["validated_step_associations"],1)
+                report=json.loads((root/"out"/vehicle/"relationship-validation.json").read_text())
+                self.assertFalse(report["executionEnabled"])
+                rel=json.loads((root/"out"/vehicle/"relationship-candidates.json").read_text())
+                self.assertTrue(all(x["sourceId"].startswith(vehicle+":") for x in rel))
+                self.assertTrue(any(x.get("status")=="exact-scope-candidate" for x in rel))
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))

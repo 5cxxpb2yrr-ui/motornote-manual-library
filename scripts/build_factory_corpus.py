@@ -296,6 +296,102 @@ def extract_diagnostics(main,source,page_ids):
         walk(proc["blocks"])
     return result
 
+
+def validate_relationships(dest, shards, vehicle):
+    """Audit generated relationships without promoting candidate evidence."""
+    sources={}; procedures={}; anchors=defaultdict(set); scopes=defaultdict(list)
+    counts=Counter(); issues=[]; links=[]; dtcs=defaultdict(list)
+    def rows():
+        for shard in shards:
+            if shard["path"].startswith("evidence-"):
+                yield from json.loads((dest/shard["path"]).read_text(encoding="utf-8"))
+    def walk(nodes,ordered=False):
+        for n in nodes:
+            yield n,ordered
+            yield from walk(n.get("children",[]),n["kind"]=="ordered-list")
+    def issue(kind,sid,rid):
+        counts[kind]+=1
+        issues.append({"kind":kind,"sourceId":sid,"recordId":rid})
+    for row in rows():
+        s=row["source"]; sid=s["id"]
+        if not sid.startswith(vehicle+":page:") or sid in sources:
+            raise ValueError("Duplicate or foreign source identity")
+        sources[sid]=tuple(s["scope"])
+        proc=s.get("procedure")
+        if proc:
+            steps=set(); nodes=set()
+            for n,ordered in walk(proc["blocks"]):
+                if "id" in n:
+                    if n["id"] in nodes: raise ValueError("Duplicate DOM identity")
+                    nodes.add(n["id"])
+                if ordered and n["kind"]=="item": steps.add(n["id"])
+                for key in ("id","name"):
+                    a=n.get("attributes",{}).get(key)
+                    if isinstance(a,str): anchors[sid].add(a)
+            procedures[sid]=(proc["id"],steps)
+            if s["scope"]: scopes[tuple(s["scope"])].append(proc["id"])
+    def reference(sid,rid,ref):
+        target=ref.get("targetId")
+        if not target:
+            issue("unclassified_reference",sid,rid); return
+        if target not in sources:
+            issue("missing_reference_target",sid,rid); return
+        counts["resolved_page_references"]+=1
+        anchor=unquote(ref.get("anchor",""))
+        status="page-resolved"
+        if anchor:
+            if anchor in anchors[target]:
+                counts["resolved_anchor_references"]+=1; status="anchor-present"
+            else:
+                issue("anchor_needs_review",sid,rid); status="anchor-unverified"
+        links.append({"sourceId":sid,"recordId":rid,"targetId":target,"anchor":anchor,"status":status})
+    for row in rows():
+        s=row["source"]; sid=s["id"]; proc=procedures.get(sid)
+        table_ids={t["id"]:t for t in row["tables"]}
+        seen=set()
+        for i,ref in enumerate(s["links"]): reference(sid,sid+":link:"+str(i),ref)
+        for t in s.get("technicalRecords",[]):
+            rid=t["id"]
+            if rid in seen or t["sourceId"]!=sid or t["executionEnabled"] is not False:
+                raise ValueError("Invalid technical record identity or authorization")
+            seen.add(rid)
+            step=t.get("stepId")
+            if step:
+                if not proc or t["procedureId"]!=proc[0] or step not in proc[1]:
+                    raise ValueError("Dangling technical step association")
+                counts["validated_step_associations"]+=1
+            if t["kind"]=="torque-table-row":
+                table=table_ids.get(t.get("tableId"))
+                if not table or not 0<=t["rowIndex"]<len(table["rows"]):
+                    raise ValueError("Dangling torque table row")
+                candidates=scopes.get(sources[sid],[])
+                links.append({"sourceId":sid,"recordId":rid,"candidateProcedureIds":candidates,
+                              "status":"exact-scope-candidate" if candidates else "unassigned"})
+                counts["torque_rows_with_scope_candidates" if candidates else "torque_rows_without_scope_candidates"]+=1
+            if t["kind"] in ("torque","torque-table-row") and not t.get("fastener"):
+                issue("fastener_needs_review",sid,rid)
+        diag=s.get("diagnostic")
+        if diag:
+            for code in diag["codes"]: dtcs[code].append(sid)
+            for d in diag["decisions"]:
+                if not proc or d["stepId"] not in proc[1]:
+                    raise ValueError("Dangling diagnostic step")
+                if not d["question"]: issue("decision_question_missing",sid,d["id"])
+                for b in d["branches"]:
+                    if not b["references"]: issue("text_only_branch",sid,b["evidenceAnchor"])
+                    for ref in b["references"]: reference(sid,b["evidenceAnchor"],ref)
+            for table in diag["tables"]:
+                for i,cells in enumerate(table["rows"]):
+                    for j,cell in enumerate(cells):
+                        for ref in cell["references"]: reference(sid,table["id"]+":"+str(i)+":"+str(j),ref)
+        for image in s["diagrams"]:
+            if not image["assetExists"]: issue("missing_diagram_asset",sid,image["id"])
+    counts["unique_dtc_title_codes"]=len(dtcs)
+    counts["validated_sources"]=len(sources)
+    counts["validated_procedures"]=len(procedures)
+    return {"review":"candidate","executionEnabled":False,"counts":dict(counts),"issues":issues},links,[{"code":code,"sourceIds":ids} for code,ids in sorted(dtcs.items())]
+
+
 def write_json(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
     path.write_text(json.dumps(value,ensure_ascii=False,separators=(",",":"))+"\n",encoding="utf-8")
@@ -351,6 +447,9 @@ def build(root,out,revision):
         alias=[{"fingerprint":k,"members":v,"review":"candidate"} for k,v in sorted(groups.items()) if len(v)>1]
         scopes_data=[{"scope":list(k),"sourceIds":v} for k,v in sorted(scopes.items())]
         shards += [write_json(dest/"table-alias-candidates.json",alias),write_json(dest/"component-scope-index.json",scopes_data),write_json(dest/"source-warnings.json",warnings)]
+        report,relationships,dtc_index=validate_relationships(dest,shards,vehicle)
+        shards += [write_json(dest/"relationship-validation.json",report),write_json(dest/"relationship-candidates.json",relationships),write_json(dest/"dtc-index.json",dtc_index)]
+        counts.update(report["counts"])
         counts["exact_table_alias_groups"]=len(alias)
         counts["component_scopes"]=len(scopes_data)
         manifest["vehicles"][vehicle]={"manualRoot":folder,"counts":dict(counts),"files":shards}
