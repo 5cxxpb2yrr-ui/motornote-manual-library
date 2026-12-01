@@ -98,6 +98,28 @@ class TestFactoryCorpus(unittest.TestCase):
                 rel=json.loads((root/"out"/vehicle/"relationship-candidates.json").read_text())
                 self.assertTrue(all(x["sourceId"].startswith(vehicle+":") for x in rel))
                 self.assertTrue(any(x.get("status")=="exact-scope-candidate" for x in rel))
+    def test_reconciliation_merged_cells_and_context(self):
+        from build_factory_corpus import expand_table_rows, normalize_table_row, torque_scope_candidates
+        def cell(text,header=False,rs="1",cs="1"):
+            return {"text":text,"header":header,"rowspan":rs,"colspan":cs}
+        rows=[[cell("Part tightened",True,cs="2"),cell("N*m",True),cell("ft.*lbf",True)],
+              [cell("Union nut",rs="2"),cell("without SST"),cell("15"),cell("11")],
+              [cell("with SST"),cell("14"),cell("10")]]
+        table={"rows":rows}
+        grid=expand_table_rows(rows)
+        a=normalize_table_row(table,2,grid)
+        self.assertEqual(a["labels"],["Union nut","with SST"])
+        self.assertEqual(a["values"][0]["value"],14)
+        self.assertEqual(a["values"][0]["unit"],"N·m")
+        self.assertEqual(a["values"][0]["cell"],[2,1])
+        self.assertEqual(torque_scope_candidates(("Brakes","Specifications"),"Rear brake torque specifications","Union nut",[(("Brakes","Rear brake shoe"),["rear"]),(("Brakes","Front brake pad"),["front"]),(("Other","Rear brake shoe"),["other"])]),["rear"])
+    def test_nonprocedure_anchor_index(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/"pages").mkdir(); p=root/"pages/1.html"
+            p.write_text(HTML.replace("<table>",'<a name="Brake%20System/"></a><table>',1))
+            s,_,_,_=parse_page(p,"example",root,{1,2})
+            self.assertIn("Brake%20System/",s["anchors"])
+            self.assertNotIn("procedure",s)
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))

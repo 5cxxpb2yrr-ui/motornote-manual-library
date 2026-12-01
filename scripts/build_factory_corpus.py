@@ -91,6 +91,7 @@ def parse_page(path, vehicle, manual_root, page_ids):
     source={"id":sid,"page":page,"path":path.relative_to(manual_root).as_posix(),
             "sha256":hashlib.sha256(raw).hexdigest(),"title":title,"breadcrumbs":crumbs,
             "scope":scope,"review":"candidate","links":[],"diagrams":[]}
+    source["anchors"]=sorted({str(tag[key]) for tag in soup.find_all(True) for key in ("id","name") if tag.has_attr(key) and isinstance(tag[key],str) and tag[key]})
     tables=[]; passages=[]; warnings=[]
     if main is None or not title:
         warnings.append({"sourceId":sid,"reason":"missing main content or title"})
@@ -119,6 +120,11 @@ def parse_page(path, vehicle, manual_root, page_ids):
         caption=t.find("caption")
         previous=t.find_previous(["h2","h3","h4","h5","h6"])
         context=clean(previous.get_text(" ",strip=True)) if previous else title
+        # A factory table title is authoritative only within the current table boundary.
+        for sibling in t.previous_siblings:
+            if getattr(sibling,"name",None)=="table": break
+            if "clsTableTitle" in (getattr(sibling,"attrs",{}) or {}).get("class",[]):
+                context=clean(sibling.get_text(" ",strip=True)); break
         rows=[]
         for tr in t.find_all("tr"):
             if tr.find_parent("table") is not t:
@@ -297,6 +303,76 @@ def extract_diagnostics(main,source,page_ids):
     return result
 
 
+
+def expand_table_rows(rows):
+    """Expand merged cells while retaining original cell coordinates."""
+    grid=[]; occupied={}
+    for i,row in enumerate(rows):
+        col=0
+        for j,cell in enumerate(row):
+            while (i,col) in occupied: col+=1
+            try:
+                rs=int(cell["rowspan"]); cs=int(cell["colspan"])
+            except (ValueError,TypeError): return None
+            if not 1<=rs<=1000 or not 1<=cs<=100 or i+rs>len(rows): return None
+            for y in range(i,i+rs):
+                for x in range(col,col+cs):
+                    if (y,x) in occupied: return None
+                    occupied[y,x]={"cell":cell,"origin":[i,j]}
+            col+=cs
+        grid.append([occupied.get((i,x)) for x in range(max((x for y,x in occupied if y==i),default=-1)+1)])
+    return grid
+
+def normalize_table_row(table,index,grid=None):
+    if grid is None: return None
+    row=grid[index]
+    # Only explicit unit columns are used, and cell-level units override headers.
+    headers={}
+    for previous in grid[:index]:
+        for col,entry in enumerate(previous):
+            if entry and entry["cell"]["header"]:
+                label=entry["cell"]["text"]
+                vals=torque_values("1 "+label)
+                if len(vals)==1 and clean(vals[0]["original"])==clean("1 "+label):
+                    headers[col]=vals[0]["unit"]
+    labels=[]; values=[]; origins=set()
+    for col,entry in enumerate(row):
+        if not entry: continue
+        cell=entry["cell"]; origin=tuple(entry["origin"])
+        if cell["header"] or origin in origins: continue
+        origins.add(origin)
+        raw=cell["text"]
+        if col in headers:
+            parsed=torque_values(raw)
+            if not parsed and re.fullmatch(r"\d+(?:\.\d+)?",raw):
+                parsed=torque_values(raw+" "+headers[col])
+            for v in parsed:
+                values.append({"value":v["value"],"unit":v["unit"],"convertedNm":v["convertedNm"],"cell":list(origin),"original":raw})
+        elif raw: labels.append(raw)
+    return {"labels":labels,"values":values,"review":"candidate","executionEnabled":False}
+
+SCOPE_STOP={"torque","specifications","specification","service","data","system","assembly","subassembly","sub","of","the","and","at","with","without","bolt","nut","bolts","nuts","part","tightened","installation","removal"}
+def scope_tokens(value):
+    return set(re.findall(r"[a-z0-9]+",value.casefold()))-SCOPE_STOP
+
+def torque_scope_candidates(scope,context,label,scope_index):
+    # Compare only within the same first system. Do not equate torque values.
+    if not scope: return []
+    target=scope_tokens(context)
+    label_tokens=scope_tokens(label)
+    if not target: return []
+    matches=[]
+    for candidate,ids in scope_index:
+        if not candidate or candidate[0].casefold()!=scope[0].casefold(): continue
+        words=scope_tokens(candidate[-1])
+        if any((side in target and opposite in words) or (side in label_tokens and opposite in words)
+               for side,opposite in (("front","rear"),("rear","front"),("left","right"),("right","left"))): continue
+        shared=target & words
+        if len(shared)<2 or not target<=words: continue
+        matches.extend(ids)
+    return sorted(set(matches))
+
+
 def validate_relationships(dest, shards, vehicle):
     """Audit generated relationships without promoting candidate evidence."""
     sources={}; procedures={}; anchors=defaultdict(set); scopes=defaultdict(list)
@@ -317,6 +393,8 @@ def validate_relationships(dest, shards, vehicle):
         if not sid.startswith(vehicle+":page:") or sid in sources:
             raise ValueError("Duplicate or foreign source identity")
         sources[sid]=tuple(s["scope"])
+        anchors[sid].update(s.get("anchors",[]))
+        anchors[sid].update(unquote(a) for a in s.get("anchors",[]))
         proc=s.get("procedure")
         if proc:
             steps=set(); nodes=set()
@@ -330,6 +408,7 @@ def validate_relationships(dest, shards, vehicle):
                     if isinstance(a,str): anchors[sid].add(a)
             procedures[sid]=(proc["id"],steps)
             if s["scope"]: scopes[tuple(s["scope"])].append(proc["id"])
+    scope_index=list(scopes.items())
     def reference(sid,rid,ref):
         target=ref.get("targetId")
         if not target:
@@ -348,6 +427,7 @@ def validate_relationships(dest, shards, vehicle):
     for row in rows():
         s=row["source"]; sid=s["id"]; proc=procedures.get(sid)
         table_ids={t["id"]:t for t in row["tables"]}
+        table_grids={t["id"]:expand_table_rows(t["rows"]) for t in row["tables"] if t["kind"]=="torque-table"}
         seen=set()
         for i,ref in enumerate(s["links"]): reference(sid,sid+":link:"+str(i),ref)
         for t in s.get("technicalRecords",[]):
@@ -364,9 +444,16 @@ def validate_relationships(dest, shards, vehicle):
                 table=table_ids.get(t.get("tableId"))
                 if not table or not 0<=t["rowIndex"]<len(table["rows"]):
                     raise ValueError("Dangling torque table row")
+                normalized=normalize_table_row(table,t["rowIndex"],table_grids[table["id"]])
                 candidates=scopes.get(sources[sid],[])
+                status="exact-scope-candidate" if candidates else "unassigned"
+                if not candidates:
+                    candidates=torque_scope_candidates(sources[sid],table["context"]," ".join(normalized["labels"]) if normalized else t["evidence"],scope_index)
+                    if candidates: status="table-context-candidate"
+                if normalized and normalized["values"]: counts["torque_rows_with_normalized_values"]+=1
+                if status=="table-context-candidate": counts["torque_rows_with_context_candidates"]+=1
                 links.append({"sourceId":sid,"recordId":rid,"candidateProcedureIds":candidates,
-                              "status":"exact-scope-candidate" if candidates else "unassigned"})
+                              "normalizedRow":normalized,"status":status})
                 counts["torque_rows_with_scope_candidates" if candidates else "torque_rows_without_scope_candidates"]+=1
             if t["kind"] in ("torque","torque-table-row") and not t.get("fastener"):
                 issue("fastener_needs_review",sid,rid)
