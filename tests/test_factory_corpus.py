@@ -168,6 +168,17 @@ class TestFactoryCorpus(unittest.TestCase):
             self.assertEqual([b["label"] for b in dec[0]["branches"]],["ng","ok"])
             self.assertIn("candidateNextStepId",dec[0]["branches"][1])
             self.assertNotIn("candidateNextStepId",dec[0]["branches"][0])
+    def test_illustration_relationships_keep_occurrence_scope(self):
+        html=HTML.replace("Torque Specifications","Installation").replace("<table>",'<ol><li>First operation<div class="imageHolder" id="a"><span class="imageCaption">First illustration</span><img src="../images/shared.gif"></div></li><li>Second operation<div class="imageHolder" id="b"><span class="imageCaption">Second illustration</span><img src="../images/shared.gif"></div></li></ol><table>',1)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/"pages").mkdir(); p=root/"pages/1.html"; p.write_text(html)
+            s,_,_,_=parse_page(p,"example",root,{1,2})
+            rel=s["illustrationRelationships"]
+            self.assertEqual(len(rel),2)
+            self.assertNotEqual(rel[0]["diagramId"],rel[1]["diagramId"])
+            self.assertNotEqual(rel[0]["stepId"],rel[1]["stepId"])
+            self.assertEqual(s["diagrams"][0]["label"],"First illustration")
+            self.assertTrue(all(not x["executionEnabled"] for x in rel))
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))

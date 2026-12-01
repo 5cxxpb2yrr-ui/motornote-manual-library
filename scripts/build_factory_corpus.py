@@ -110,10 +110,13 @@ def parse_page(path, vehicle, manual_root, page_ids):
         if not target or target.startswith("icons/"):
             continue
         figure=img.find_parent(["figure"])
-        caption=figure.find("figcaption") if figure else None
+        holder=img.find_parent("div",class_="imageHolder")
+        caption=holder.select_one(".imageCaption") if holder else (figure.find("figcaption") if figure else None)
         source["diagrams"].append({"id":f"{sid}:image:{i}","path":target,
                 "label":clean(caption.get_text(" ",strip=True)) if caption else clean(img.get("alt","")),
-                "assetExists":(manual_root/target).is_file(),"calloutReview":"unverified"})
+                "assetExists":(manual_root/target).is_file(),"calloutReview":"unverified",
+                "figureId":holder.get("id") if holder else None,
+                "figureAnchors":[a["name"] for a in holder.find_all("a",attrs={"name":True})] if holder else []})
     for i,t in enumerate(main.find_all("table")):
         if t.find_parent("table"):
             continue
@@ -161,6 +164,7 @@ def parse_page(path, vehicle, manual_root, page_ids):
     if procedure is not None: source["procedure"]=procedure
     source["technicalRecords"]=normalize_technical(source,tables)
     source["figureTorqueRecords"]=extract_figure_torques(main,source,manual_root,page_ids)
+    source["illustrationRelationships"]=illustration_relationships(source)
     diagnostic=extract_diagnostics(main,source,page_ids)
     if diagnostic is not None: source["diagnostic"]=diagnostic
     return source,tables,passages,warnings
@@ -584,6 +588,12 @@ def validate_relationships(dest, shards, vehicle):
                 counts["torque_rows_with_scope_candidates" if candidates else "torque_rows_without_scope_candidates"]+=1
             if t["kind"] in ("torque","torque-table-row") and not t.get("fastener"):
                 issue("fastener_needs_review",sid,rid)
+        for rel in s.get("illustrationRelationships",[]):
+            if rel["diagramId"] not in {x["id"] for x in s["diagrams"]}: raise ValueError("Dangling illustration identity")
+            if rel.get("stepId") and (not proc or rel["stepId"] not in proc[1]): raise ValueError("Dangling illustration step")
+            links.append(rel)
+            counts["illustration_"+rel["kind"].replace("-","_")]+=1
+            if rel.get("stepId"): counts["illustration_step_containment_candidates"]+=1
         diag=s.get("diagnostic")
         if diag:
             for code in diag["codes"]: dtcs[code].append(sid)
@@ -659,6 +669,42 @@ def extract_figure_torques(main,source,manual_root,page_ids):
                             "applicabilityEvidence":figure["caption"],
                             "review":"candidate","executionEnabled":False})
     return records
+
+
+
+def illustration_relationships(source):
+    """Link exact image occurrences and step containment; never interpret pixels."""
+    diagrams=source["diagrams"]
+    proc=source.get("procedure")
+    results=[]
+    by_path=defaultdict(list)
+    by_figure=defaultdict(list)
+    for diagram in diagrams:
+        by_path[diagram["path"]].append(diagram)
+        if diagram.get("figureId"): by_figure[diagram["figureId"]].append(diagram)
+    if proc:
+        def walk(nodes,step=None,ordered=False,holder=None):
+            for n in nodes:
+                current=n["id"] if ordered and n["kind"]=="item" else step
+                attrs=n.get("attributes",{})
+                figure_id=attrs.get("id") if "imageHolder" in attrs.get("class",[]) else holder
+                if n["kind"]=="illustration" and n.get("assetPath"):
+                    candidates=[x for x in by_figure.get(figure_id,[]) if x["path"]==n["assetPath"]] if figure_id else by_path.get(n["assetPath"],[])
+                    if len(candidates)==1:
+                        results.append({"kind":"procedure-illustration","sourceId":source["id"],
+                            "diagramId":candidates[0]["id"],"procedureId":proc["id"],"stepId":current,
+                            "evidenceAnchor":n["id"],"association":"dom-containment" if current else "procedure-only",
+                            "review":"candidate","executionEnabled":False})
+                walk(n.get("children",[]),current,n["kind"]=="ordered-list",figure_id)
+        walk(proc["blocks"])
+    for record in source.get("figureTorqueRecords",[]):
+        figure=record["figure"]
+        candidates=[x for x in by_figure.get(figure.get("figureId"),[]) if x["path"]==figure["assetPath"]]
+        if len(candidates)==1:
+            results.append({"kind":"figure-torque-evidence","sourceId":source["id"],"diagramId":candidates[0]["id"],
+                "figureTorqueRecordId":record["id"],"callout":record.get("callout"),
+                "association":"figure-id-and-asset","review":"candidate","executionEnabled":False})
+    return results
 
 
 def write_json(path,value):
