@@ -154,6 +154,8 @@ def parse_page(path, vehicle, manual_root, page_ids):
     procedure=extract_procedure(main,source,manual_root,page_ids)
     if procedure is not None: source["procedure"]=procedure
     source["technicalRecords"]=normalize_technical(source,tables)
+    diagnostic=extract_diagnostics(main,source,page_ids)
+    if diagnostic is not None: source["diagnostic"]=diagnostic
     return source,tables,passages,warnings
 
 
@@ -224,6 +226,76 @@ def normalize_technical(source,tables):
                  fastener=None,applicability=None)
     return records
 
+
+DTC_CODE = re.compile(r"\b[PCBU][0-9A-F]{4}\b",re.I)
+DIAGNOSTIC_SCOPE = re.compile(r"diagnos|trouble code|symptom|DTC\b|troubleshoot",re.I)
+BRANCH_LABEL = re.compile(r"^(yes|no|ok|ng|pass|fail)\s*[:：]",re.I)
+def extract_diagnostics(main,source,page_ids):
+    """Capture diagnostic evidence, never invent an executable decision edge."""
+    crumbs=source["breadcrumbs"]
+    if len(crumbs)<5 or not re.match(r"^Repair and Diagnosis",crumbs[4]): return None
+    codes=list(dict.fromkeys(m.group(0).upper() for m in DTC_CODE.finditer(source["title"])))
+    if not codes and not DIAGNOSTIC_SCOPE.search(" ".join(crumbs[5:])): return None
+    proc=source.get("procedure")
+    result={"id":source["id"]+":diagnostic","sourceId":source["id"],"codes":codes,
+            "review":"candidate","executionEnabled":False,"decisions":[],"tables":[]}
+    def links(tag):
+        refs=[]
+        for a in tag.find_all("a",href=True):
+            href=a["href"]; u=urlsplit(href); target=relative_target(href,"pages")
+            match=re.fullmatch(r"pages/(\d+)\.html?",target or "",re.I)
+            row={"href":href,"label":clean(a.get_text(" ",strip=True)),"anchor":unquote(u.fragment)}
+            if match:
+                n=int(match.group(1)); row.update(targetId=source_id(source["id"].split(":")[0],n),targetExists=n in page_ids)
+            elif not u.path and not u.scheme and not u.netloc and u.fragment:
+                row.update(targetId=source["id"],targetExists=bool(main.find(id=unquote(u.fragment)) or main.find(attrs={"name":unquote(u.fragment)})))
+            refs.append(row)
+        return refs
+    # Diagnostic tables retain header context, merged cells and per-cell links.
+    for i,table in enumerate(main.find_all("table")):
+        if table.find_parent("table"): continue
+        rows=[]
+        for tr in table.find_all("tr"):
+            if tr.find_parent("table") is not table: continue
+            cells=[{"text":clean(c.get_text(" ",strip=True)),"header":c.name=="th",
+                    "rowspan":c.get("rowspan","1"),"colspan":c.get("colspan","1"),"references":links(c)}
+                   for c in tr.find_all(["td","th"],recursive=False)]
+            if cells: rows.append(cells)
+        if rows: result["tables"].append({"id":source["id"]+":diagnostic-table:"+str(i),"rows":rows})
+    if proc:
+        def walk(nodes,ordered=False):
+            for n in nodes:
+                if n["kind"]=="item" and ordered: inspect(n)
+                walk(n.get("children",[]),n["kind"]=="ordered-list")
+        def descendants(n):
+            yield n
+            for c in n.get("children",[]): yield from descendants(c)
+        def text_of(n):
+            return clean(" ".join(x.get("text","") for x in descendants(n) if x["kind"]=="text"))
+        def inspect(n):
+            # Only adjacent direct paragraphs within this ordered step can form a group.
+            # Do not treat nested steps or unrelated notes as the parent's answer.
+            question=None; group=None
+            for child in n.get("children",[]):
+                if child["kind"]=="text" and not child["text"].strip(): continue
+                if child.get("tag")!="p":
+                    question=None; group=None; continue
+                value=text_of(child); match=BRANCH_LABEL.match(value)
+                if match:
+                    if group is None:
+                        group={"id":child["id"]+":decision","stepId":n["id"],
+                               "question":question,"branches":[],"review":"candidate"}
+                        result["decisions"].append(group)
+                    refs=[{k:x[k] for k in ("href","anchor","targetId","targetExists") if k in x}
+                          for x in descendants(child) if x["kind"]=="reference" and "href" in x]
+                    group["branches"].append({"label":match.group(1).lower(),"evidence":value,
+                        "evidenceAnchor":child["id"],"references":refs})
+                else:
+                    question={"text":value,"evidenceAnchor":child["id"]} if "?" in value else None
+                    group=None
+        walk(proc["blocks"])
+    return result
+
 def write_json(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
     path.write_text(json.dumps(value,ensure_ascii=False,separators=(",",":"))+"\n",encoding="utf-8")
@@ -246,6 +318,13 @@ def build(root,out,revision):
         for p in pages:
             source,tables,passages,issues=parse_page(p,vehicle,manual,ids)
             counts["pages"]+=1
+            if "diagnostic" in source:
+                diag=source["diagnostic"]
+                counts["diagnostic_sources"]+=1
+                counts["dtc_title_mentions"]+=len(diag["codes"])
+                counts["diagnostic_tables"]+=len(diag["tables"])
+                counts["diagnostic_decisions"]+=len(diag["decisions"])
+                counts["diagnostic_branches"]+=sum(len(d["branches"]) for d in diag["decisions"])
             for record in source.get("technicalRecords",[]):
                 counts["technical_"+record["kind"].replace("-","_")]+=1
                 if record["stepId"]: counts["step_linked_technical_candidates"]+=1

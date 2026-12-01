@@ -64,6 +64,22 @@ class TestFactoryCorpus(unittest.TestCase):
             self.assertTrue(any(r["kind"]=="replacement-part" and r["required"] is None for r in records))
             self.assertTrue(any(r["kind"]=="consumable" for r in records))
             self.assertTrue(all(not r["executionEnabled"] for r in records))
+    def test_diagnostic_decisions_and_table_evidence(self):
+        html=HTML.replace("Torque Specifications","Diagnostic Procedure DTC P0123").replace("<table>",'<ol><li><p>Is the result normal?</p><p><span>Yes:</span> Go to <a href="#next">2</a>.</p><p>No: Refer to <a href="../pages/2.html">test</a>.</p></li><li><a name="next"></a><p>Another question?</p><p>OK: Finish.</p><p>NG: Repeat.</p></li></ol><table>',1)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/"pages").mkdir(); p=root/"pages/1.html"; p.write_text(html)
+            s,_,_,_=parse_page(p,"example",root,{1,2})
+            diag=s["diagnostic"]
+            self.assertEqual(diag["codes"],["P0123"])
+            self.assertEqual(len(diag["decisions"]),2)
+            first=diag["decisions"][0]
+            self.assertEqual(first["question"]["text"],"Is the result normal?")
+            self.assertEqual([b["label"] for b in first["branches"]],["yes","no"])
+            self.assertTrue(first["branches"][0]["references"][0]["targetExists"])
+            self.assertEqual(first["branches"][1]["references"][0]["targetId"],"example:page:2")
+            self.assertNotEqual(first["stepId"],diag["decisions"][1]["stepId"])
+            self.assertEqual(diag["tables"][0]["rows"][1][0]["rowspan"],"2")
+            self.assertFalse(diag["executionEnabled"])
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))
