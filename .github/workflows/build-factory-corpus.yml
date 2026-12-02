@@ -1,0 +1,84 @@
+name: Build V22 factory knowledge corpus
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "requirements-factory-corpus.txt"
+      - scripts/build_factory_corpus.py
+      - tests/test_factory_corpus.py
+      - .github/workflows/build-factory-corpus.yml
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build both manuals locally or publish a new isolated R2 candidate release
+        type: choice
+        options: [dry-run, stage]
+        default: dry-run
+        required: true
+      confirmation:
+        description: Stage only - STAGE_V22_FACTORY_CORPUS
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: v22-factory-corpus
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check authorization before any R2 write
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'stage'
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$CONFIRMATION" = STAGE_V22_FACTORY_CORPUS
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install factory corpus parser dependencies
+        run: python -m pip install -r requirements-factory-corpus.txt
+      - name: Synthetic parser and isolation tests
+        run: python -m unittest discover -s tests -p test_factory_corpus.py -v
+      - name: Build both source corpora
+        run: python scripts/build_factory_corpus.py --root . --output "$RUNNER_TEMP/v22-corpus" --revision "$GITHUB_SHA"
+      - name: Show aggregate counts only
+        run: |
+          python - "$RUNNER_TEMP/v22-corpus/manifest.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json,sys
+          m=json.load(open(sys.argv[1]))
+          print("## V22 candidate corpus (not approved for execution)")
+          for vehicle,record in m["vehicles"].items():
+              print("###",vehicle)
+              for k,v in record["counts"].items():
+                  print(f"- {k}: {v}")
+          PY
+      - name: Stage immutable candidate corpus to existing private bucket
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/main'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: "3481a3f4006a12f337ceb86104d0816b"
+        run: |
+          set -euo pipefail
+          test -n "$AWS_ACCESS_KEY_ID" && test -n "$AWS_SECRET_ACCESS_KEY"
+          python -m pip install awscli
+          ENDPOINT="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          PREFIX="knowledge/v22/candidates/$GITHUB_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          BUCKET=motornote-manual-site
+          # Refuse to reuse any populated release prefix; never delete or modify existing keys.
+          test "$(aws --endpoint-url "$ENDPOINT" s3api list-objects-v2 --bucket "$BUCKET" --prefix "$PREFIX/" --max-keys 1 --query KeyCount --output text)" = 0
+          aws --endpoint-url "$ENDPOINT" s3 cp "$RUNNER_TEMP/v22-corpus/" "s3://$BUCKET/$PREFIX/" --recursive --exclude manifest.json --only-show-errors
+          # Manifest uploaded last, only after every evidence shard succeeds.
+          aws --endpoint-url "$ENDPOINT" s3 cp "$RUNNER_TEMP/v22-corpus/manifest.json" "s3://$BUCKET/$PREFIX/manifest.json" --content-type application/json --only-show-errors
+          aws --endpoint-url "$ENDPOINT" s3 cp "s3://$BUCKET/$PREFIX/manifest.json" "$RUNNER_TEMP/remote-manifest.json" --only-show-errors
+          cmp "$RUNNER_TEMP/v22-corpus/manifest.json" "$RUNNER_TEMP/remote-manifest.json"
+          echo "Staged candidate prefix: $PREFIX" >> "$GITHUB_STEP_SUMMARY"
