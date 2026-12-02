@@ -173,12 +173,18 @@ class TestFactoryCorpus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); (root/"pages").mkdir(); p=root/"pages/1.html"; p.write_text(html)
             s,_,_,_=parse_page(p,"example",root,{1,2})
-            rel=s["illustrationRelationships"]
+            all_rel=s["illustrationRelationships"]
+            self.assertEqual(len(all_rel),3)
+            rel=[x for x in all_rel if x.get("stepId")]
             self.assertEqual(len(rel),2)
+            page_rel=[x for x in all_rel if not x.get("stepId")]
+            self.assertEqual(len(page_rel),1)
+            self.assertEqual(page_rel[0]["association"],"procedure-only")
+            self.assertEqual(len({x["diagramId"] for x in all_rel}),3)
             self.assertNotEqual(rel[0]["diagramId"],rel[1]["diagramId"])
             self.assertNotEqual(rel[0]["stepId"],rel[1]["stepId"])
             self.assertEqual(s["diagrams"][0]["label"],"First illustration")
-            self.assertTrue(all(not x["executionEnabled"] for x in rel))
+            self.assertTrue(all(not x["executionEnabled"] for x in all_rel))
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))
