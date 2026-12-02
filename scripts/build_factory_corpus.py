@@ -712,6 +712,67 @@ def write_json(path,value):
     path.write_text(json.dumps(value,ensure_ascii=False,separators=(",",":"))+"\n",encoding="utf-8")
     return {"path":path.name,"sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"bytes":path.stat().st_size}
 
+# Keep each relationship partition below the mobile retrieval ceiling.
+# Index both origin and explicit target sources; do not invent reverse evidence.
+RELATIONSHIP_LIMIT = 2 * 1024 * 1024
+
+def write_targeted_indexes(dest, evidence_shards, relationships, vehicle, limit=RELATIONSHIP_LIMIT):
+    if limit < 3:
+        raise ValueError("Invalid partition limit")
+    source_index = {}
+    for shard in evidence_shards:
+        if not re.fullmatch(r"evidence-\d{4}\.json",shard["path"]):
+            continue
+        for row in json.loads((dest/shard["path"]).read_text(encoding="utf-8")):
+            source = row["source"]; sid = source["id"]
+            if sid != source_id(vehicle,source["page"]) or sid in source_index:
+                raise ValueError("Invalid or duplicate source directory identity")
+            source_index[sid] = {"evidence":shard["path"],"relationships":[]}
+    entries=[]; batch=[]; batch_sources=set(); size=3; count=0
+    def flush():
+        nonlocal batch,batch_sources,size
+        if not batch: return
+        name=f"relationships-{len(entries):04d}.json"
+        entry=write_json(dest/name,batch)
+        if entry["bytes"]>limit:
+            raise ValueError("Relationship partition exceeded byte limit")
+        entries.append(entry)
+        for sid in sorted(batch_sources):
+            source_index[sid]["relationships"].append(name)
+        batch=[]; batch_sources=set(); size=3
+    def identity(value):
+        if not isinstance(value,str):
+            raise ValueError("Invalid relationship source identity")
+        match=re.fullmatch(re.escape(vehicle)+r":page:(\d+)(?::.*)?",value)
+        if not match:
+            raise ValueError("Foreign relationship identity")
+        sid=source_id(vehicle,int(match.group(1)))
+        if sid not in source_index:
+            raise ValueError("Relationship source absent from directory")
+        return sid
+    for rel in relationships:
+        related={identity(rel["sourceId"])}
+        if rel.get("targetId"): related.add(identity(rel["targetId"]))
+        for pid in rel.get("candidateProcedureIds",[]): related.add(identity(pid))
+        for operation in rel.get("operationCandidates",[]):
+            related.add(identity(operation["procedureId"]))
+        encoded=json.dumps(rel,ensure_ascii=False,separators=(",",":")).encode("utf-8")
+        if len(encoded)+3>limit:
+            raise ValueError("Individual relationship exceeds partition limit")
+        addition=len(encoded)+(1 if batch else 0)
+        if size+addition>limit:
+            flush(); addition=len(encoded)
+        batch.append(rel); batch_sources.update(related); size+=addition; count+=1
+    flush()
+    if count!=len(relationships):
+        raise ValueError("Relationship count mismatch")
+    # Each record is stored once, in original order. Directory references may
+    # point to the same partition from several source IDs.
+    directory={"schemaVersion":1,"vehicleId":vehicle,"review":"candidate","executionEnabled":False,
+               "relationshipCount":count,"sources":source_index}
+    entries.append(write_json(dest/"source-directory.json",directory))
+    return entries
+
 def build(root,out,revision):
     if not re.fullmatch(r"[a-f0-9]{40}",revision):
         raise ValueError("Expected pinned 40-character corpus commit")
@@ -767,7 +828,13 @@ def build(root,out,revision):
         scopes_data=[{"scope":list(k),"sourceIds":v} for k,v in sorted(scopes.items())]
         shards += [write_json(dest/"table-alias-candidates.json",alias),write_json(dest/"component-scope-index.json",scopes_data),write_json(dest/"source-warnings.json",warnings)]
         report,relationships,dtc_index=validate_relationships(dest,shards,vehicle)
-        shards += [write_json(dest/"relationship-validation.json",report),write_json(dest/"relationship-candidates.json",relationships),write_json(dest/"dtc-index.json",dtc_index)]
+        partitions=write_targeted_indexes(dest,shards,relationships,vehicle)
+        shards += partitions+[write_json(dest/"relationship-validation.json",report),write_json(dest/"dtc-index.json",dtc_index)]
+        counts["relationship_candidates"]=len(relationships)
+        counts["relationship_partitions"]=sum(e["path"].startswith("relationships-") for e in partitions)
+        counts["source_directory_entries"]=len(ids)
+        if any(e["bytes"]>32*1024*1024 for e in shards):
+            raise ValueError("Corpus object exceeds gateway limit")
         counts.update(report["counts"])
         counts["exact_table_alias_groups"]=len(alias)
         counts["component_scopes"]=len(scopes_data)

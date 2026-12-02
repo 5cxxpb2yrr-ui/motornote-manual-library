@@ -95,7 +95,12 @@ class TestFactoryCorpus(unittest.TestCase):
                 self.assertEqual(v["counts"]["validated_step_associations"],1)
                 report=json.loads((root/"out"/vehicle/"relationship-validation.json").read_text())
                 self.assertFalse(report["executionEnabled"])
-                rel=json.loads((root/"out"/vehicle/"relationship-candidates.json").read_text())
+                rel=[x for entry in v["files"] if entry["path"].startswith("relationships-")
+                     for x in json.loads((root/"out"/vehicle/entry["path"]).read_text())]
+                directory=json.loads((root/"out"/vehicle/"source-directory.json").read_text())
+                self.assertEqual(directory["relationshipCount"],len(rel))
+                self.assertEqual(set(directory["sources"]),{vehicle+":page:1",vehicle+":page:2"})
+                self.assertFalse(directory["executionEnabled"])
                 self.assertTrue(all(x["sourceId"].startswith(vehicle+":") for x in rel))
                 self.assertTrue(any(x.get("status")=="exact-scope-candidate" for x in rel))
     def test_reconciliation_merged_cells_and_context(self):
@@ -185,6 +190,29 @@ class TestFactoryCorpus(unittest.TestCase):
             self.assertNotEqual(rel[0]["stepId"],rel[1]["stepId"])
             self.assertEqual(s["diagrams"][0]["label"],"First illustration")
             self.assertTrue(all(not x["executionEnabled"] for x in all_rel))
+    def test_targeted_relationship_partitions_preserve_every_record(self):
+        import json, hashlib
+        from build_factory_corpus import write_json, write_targeted_indexes
+        with tempfile.TemporaryDirectory() as d:
+            dest=Path(d); vehicle="example"
+            evidence=[write_json(dest/"evidence-0000.json",[{"source":{"id":"example:page:1","page":1}},{"source":{"id":"example:page:3","page":3}}])]
+            rel=[{"sourceId":"example:page:1","targetId":"example:page:3","recordId":"example:page:1:link:"+str(i),"status":"page-resolved","anchor":"é"*20} for i in range(9)]
+            entries=write_targeted_indexes(dest,evidence,rel,vehicle,limit=500)
+            partitions=[e for e in entries if e["path"].startswith("relationships-")]
+            self.assertGreater(len(partitions),1)
+            self.assertEqual([r for e in partitions for r in json.loads((dest/e["path"]).read_text())],rel)
+            for e in partitions:
+                raw=(dest/e["path"]).read_bytes()
+                self.assertLessEqual(len(raw),500)
+                self.assertEqual(e["sha256"],hashlib.sha256(raw).hexdigest())
+            directory=json.loads((dest/"source-directory.json").read_text())
+            for sid in ("example:page:1","example:page:3"):
+                self.assertEqual(directory["sources"][sid]["evidence"],"evidence-0000.json")
+                self.assertEqual(directory["sources"][sid]["relationships"],[e["path"] for e in partitions])
+            with self.assertRaises(ValueError):
+                write_targeted_indexes(dest,evidence,[{"sourceId":"foreign:page:1"}],vehicle)
+            with self.assertRaises(ValueError):
+                write_targeted_indexes(dest,evidence,rel,vehicle,limit=10)
     def test_unsafe_links(self):
         for p in ("https://example.com/x","../../../x","//example.com/a","../%2e%2e/x"):
             self.assertIsNone(relative_target(p,"pages"))
